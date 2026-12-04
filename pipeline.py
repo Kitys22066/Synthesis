@@ -10,7 +10,7 @@
 
 import numpy as np
 from dataclasses import dataclass
-from scipy.signal import lfilter, sosfilt, sosfilt_zi, lfilter_zi, sosfiltfilt
+from scipy.signal import lfilter, sosfilt, sosfilt_zi, lfilter_zi, sosfiltfilt, filtfilt
 
 import analysis
 import effects
@@ -24,6 +24,7 @@ class PipelineParams:
     notch_freqs: tuple = (50.0, 100.0, 150.0)  # центры режекторных фильтров, Гц
     notch_q: float = 30.0                      # добротность режекторных фильтров
     use_lpf: bool = True                       # применять ли ФНЧ
+    lpf_type: str = "butter"                   # тип ФНЧ: "butter" (БИХ) | "fir" (КИХ Кайзера)
     lpf_cutoff: float = 2000.0                 # частота среза ФНЧ, Гц
     lpf_order: int = 4                         # порядок фильтра Баттерворта
     echo_delay_ms: float = 0.0                 # задержка дилея, мс (0 - выключен)
@@ -47,12 +48,16 @@ def snr_db(ref, test):
 
 def detect_note(x, fs):
     """
-    Анализ частоты сыгранной ноты двумя методами.
+    Анализ частоты сыгранной ноты: БПФ (независимая оценка) и АКФ в гибридном
+    режиме (октаву подсказывает БПФ, точность дает автокорреляция - на
+    аккордах чистая АКФ октавно-неоднозначна).
     Возвращает словарь с частотами по БПФ и АКФ, ближайшими нотами
     и отклонениями в центах.
     """
     f_fft = analysis.detect_f0_fft(x, fs)
-    f_acf = analysis.detect_f0_autocorr(x, fs)
+    # диапазон АКФ расширяем так, чтобы гарантированно накрывать оценку БПФ
+    f_acf = analysis.detect_f0_autocorr(x, fs, fmax=max(1000.0, f_fft * 1.5),
+                                        f_ref=f_fft)
     name_fft, cents_fft = freq_to_note_name(f_fft)
     name_acf, cents_acf = freq_to_note_name(f_acf)
     return {
@@ -65,10 +70,16 @@ def clean_signal(x, fs, params, zero_phase=True):
     """
     Очистка сигнала: каскад режекторных фильтров (сетевой фон) + ФНЧ.
 
-    zero_phase=True  - фильтрация нулевой фазы (sosfiltfilt, офлайн):
-                       исключает фазовые искажения сигнала, АЧХ применяется
-                       в квадрате (ослабление в полосе режекции удваивается);
-    zero_phase=False - каузальная фильтрация (sosfilt), как в реальном времени.
+    ФНЧ двух классов (params.lpf_type):
+      "butter" - БИХ Баттерворта порядка params.lpf_order;
+      "fir"    - КИХ с окном Кайзера (511 отводов, линейная ФЧХ).
+
+    zero_phase=True  - фильтрация нулевой фазы (офлайн): исключает фазовые
+                       искажения сигнала, ослабление в полосе режекции
+                       удваивается; для КИХ корректна, т.к. он имеет линейную
+                       ФЧХ (у КИХ недостаточная длина сигнала -> каузальный
+                       вариант);
+    zero_phase=False - каузальная фильтрация, как в реальном времени.
     Возвращает (очищенный сигнал, словарь метрик).
     """
     x = np.asarray(x, dtype=float)
@@ -81,12 +92,15 @@ def clean_signal(x, fs, params, zero_phase=True):
     for f0 in params.notch_freqs:
         metrics["att_%d_hz_db" % int(f0)] = analysis.component_attenuation_db(x, y, fs, f0)
     if params.use_lpf:
-        b, a = filters.design_butter_lpf(fs, params.lpf_cutoff, params.lpf_order)
-        if zero_phase:
-            from scipy.signal import filtfilt
-            y = filtfilt(b, a, y)
+        if params.lpf_type == "fir":
+            h = filters.design_fir_lpf(fs, params.lpf_cutoff)
+            if zero_phase and len(y) > 3 * len(h):
+                y = filtfilt(h, [1.0], y)
+            else:
+                y = lfilter(h, [1.0], y)
         else:
-            y = lfilter(b, a, y)
+            b, a = filters.design_butter_lpf(fs, params.lpf_cutoff, params.lpf_order)
+            y = filtfilt(b, a, y) if zero_phase else lfilter(b, a, y)
         metrics["hf_suppression_db"] = analysis.band_power_db(x, fs, 4000, 10000) - \
             analysis.band_power_db(y, fs, 4000, 10000)
     return y, metrics
@@ -139,10 +153,12 @@ class RealtimeChain:
         self.notch_enabled = bool(params.notch_freqs)
         self.sos = filters.design_notch_bank(fs, freqs, params.notch_q)
         self.zi_sos = sosfilt_zi(self.sos)
-        # --- ФНЧ (коэффициенты пересчитываются методом set_lpf_cutoff) ---
+        # --- ФНЧ (тип и срез меняются методами set_lpf_type/set_lpf_cutoff) ---
         self.lpf_enabled = bool(params.use_lpf)
+        self.lpf_type = str(getattr(params, "lpf_type", "butter"))
         self.lpf_order = int(params.lpf_order)
-        self.ba_lpf = filters.design_butter_lpf(fs, params.lpf_cutoff, self.lpf_order)
+        self.lpf_cutoff = float(params.lpf_cutoff)
+        self.ba_lpf = self._design_lpf(self.lpf_cutoff)
         self.zi_lpf = np.zeros(max(len(self.ba_lpf[0]), len(self.ba_lpf[1])) - 1)
         # --- дилей: кольцевой буфер эхо-сигнала (обратная связь на выходе) ---
         self.echo_wet = float(params.echo_wet)
@@ -168,10 +184,29 @@ class RealtimeChain:
         return max(int(round(float(ms) / 1000.0 * self.fs)), 1)
 
     # ---------- live-параметры (вызываются из интерфейса) ----------
+    def _design_lpf(self, cutoff_hz):
+        """Проектирование ФНЧ выбранного класса: 'butter' - БИХ Баттерворта,
+        'fir' - КИХ с окном Кайзера (возвращает (b, a) в обоих случаях)."""
+        if self.lpf_type == "fir":
+            return (filters.design_fir_lpf(self.fs, cutoff_hz), [1.0])
+        return filters.design_butter_lpf(self.fs, cutoff_hz, self.lpf_order)
+
     def set_lpf_cutoff(self, cutoff_hz):
         """Пересчет коэффициентов ФНЧ под новый срез (состояние zi сохраняется)."""
-        self.ba_lpf = filters.design_butter_lpf(self.fs, float(cutoff_hz),
-                                                self.lpf_order)
+        self.lpf_cutoff = float(cutoff_hz)
+        self.ba_lpf = self._design_lpf(self.lpf_cutoff)
+        n_zi = max(len(self.ba_lpf[0]), len(self.ba_lpf[1])) - 1
+        if len(self.zi_lpf) != n_zi:
+            self.zi_lpf = np.zeros(n_zi)
+
+    def set_lpf_type(self, lpf_type):
+        """Смена класса ФНЧ ('butter'/'fir'); память фильтра сбрасывается -
+        у БИХ и КИХ разная длина состояния."""
+        if str(lpf_type) == self.lpf_type:
+            return
+        self.lpf_type = str(lpf_type)
+        self.ba_lpf = self._design_lpf(self.lpf_cutoff)
+        self.zi_lpf = np.zeros(max(len(self.ba_lpf[0]), len(self.ba_lpf[1])) - 1)
 
     def set_echo(self, delay_ms, feedback):
         """Новая задержка и обратная связь дилея; при смене задержки буфер

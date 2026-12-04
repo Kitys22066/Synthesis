@@ -68,11 +68,20 @@ def detect_f0_fft(x, fs, fmin=60.0, fmax=4000.0, skip=0.10, seg=0.50):
     return float(freqs[j] + d * df)
 
 
-def detect_f0_autocorr(x, fs, fmin=60.0, fmax=1000.0, skip=0.10, seg=0.50):
+def detect_f0_autocorr(x, fs, fmin=60.0, fmax=1000.0, skip=0.10, seg=0.50,
+                       f_ref=None):
     """
     Детекция основного тона по нормированной автокорреляционной функции:
     период T соответствует первому сильному максимуму АКФ в допустимом
     диапазоне задержек [fs/fmax; fs/fmin].
+
+    f_ref - опорная частота от БПФ (гибридный режим). На полифонических
+    сигналах (аккордах) чистая АКФ октавно-неоднозначна: равномерно
+    темперированные ноты не имеют общего периода, и максимум АКФ смещается
+    на квазипериод (для Am - на 110 Гц вместо 220 Гц). В гибридном режиме
+    АКФ вычисляется в окрестности периода, подсказанного БПФ, и уточняется
+    параболической интерполяцией: октаву выбирает спектр, точность ниже
+    бина БПФ дает автокорреляция.
     """
     n = len(x)
     i0 = int(skip * n)
@@ -83,6 +92,21 @@ def detect_f0_autocorr(x, fs, fmin=60.0, fmax=1000.0, skip=0.10, seg=0.50):
     X = np.fft.rfft(s, n=nfft)
     acf = np.fft.irfft(X * np.conj(X), n=nfft)[:lag_max + 1]
     acf /= (acf[0] + 1e-12)
+
+    def _refine(lag):
+        """Параболическая интерполяция максимума АКФ по соседним отсчетам."""
+        if 0 < lag < lag_max:
+            y0, y1, y2 = acf[lag - 1], acf[lag], acf[lag + 1]
+            denom = y0 - 2.0 * y1 + y2
+            if abs(denom) > 1e-12:
+                lag = lag + np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)
+        return float(fs / lag)
+
+    if f_ref is not None and f_ref > 0:
+        lag0 = int(round(fs / f_ref))
+        if 0 < lag0 < lag_max:
+            return _refine(lag0)
+
     seg_acf = acf[lag_min:lag_max + 1]
     # локальные максимумы АКФ в допустимом диапазоне задержек
     peaks = np.where((seg_acf[1:-1] >= seg_acf[:-2]) & (seg_acf[1:-1] > seg_acf[2:]))[0] + 1
@@ -92,12 +116,7 @@ def detect_f0_autocorr(x, fs, fmin=60.0, fmax=1000.0, skip=0.10, seg=0.50):
         best = np.max(seg_acf[peaks])
         good = peaks[seg_acf[peaks] >= 0.9 * best]
         lag = int(good[0]) + lag_min  # первый сильный максимум (короткий период)
-    if 0 < lag < lag_max:
-        y0, y1, y2 = acf[lag - 1], acf[lag], acf[lag + 1]
-        denom = y0 - 2.0 * y1 + y2
-        if abs(denom) > 1e-12:
-            lag = lag + np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)
-    return float(fs / lag)
+    return _refine(lag)
 
 
 def spectral_centroid(x, fs):

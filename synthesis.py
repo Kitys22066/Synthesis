@@ -141,11 +141,15 @@ def piano_note(freq, dur, fs=FS, B=2.5e-4, seed=2):
     burst = np.zeros(n)
     burst[:nh] = hammer[:nh] * np.exp(-np.arange(nh) / (0.005 * fs))
     sig += 0.35 * burst
-    # мягкая атака и финальное затухание (устранение щелчков на границах)
-    na = int(0.008 * fs)
-    sig[:na] *= np.linspace(0.0, 1.0, na)
-    nr = int(0.15 * fs)
-    sig[-nr:] *= np.linspace(1.0, 0.0, nr)
+    # мягкая атака и финальное затухание (устранение щелчков на границах);
+    # длины этапов ограничиваются длиной ноты: на коротких нотах (< 0.16 с)
+    # атака и спад пропорционально ужимаются и не перекрываются
+    na = min(int(0.008 * fs), n)
+    nr = min(int(0.15 * fs), max(n - na, 0))
+    if na:
+        sig[:na] *= np.linspace(0.0, 1.0, na)
+    if nr:
+        sig[-nr:] *= np.linspace(1.0, 0.0, nr)
     return sig
 
 
